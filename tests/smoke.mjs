@@ -141,11 +141,12 @@ class Browser {
       '--mute-audio',
       '--autoplay-policy=no-user-gesture-required',
     ];
-    // SwiftShader GL (WebGL 2) works headless with the GPU process disabled.
-    // Without that, WebGL still works but WebGPU stays unavailable in CI.
-    if (enableWebgpu) args.push('--enable-unsafe-swiftshader', '--enable-unsafe-webgpu',
-      '--use-angle=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader');
-    else args.push('--disable-gpu');
+    // CI runners have no GPU: --enable-unsafe-swiftshader lets Chrome's bundled
+    // software ANGLE provide WebGL 2. Do NOT add --disable-gpu — with it, recent
+    // Google Chrome refuses WebGL contexts entirely (verified on Actions).
+    args.push('--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader');
+    if (enableWebgpu) args.push('--enable-unsafe-webgpu',
+      '--enable-features=Vulkan', '--use-vulkan=swiftshader');
     args.push('about:blank');
     const proc = spawn(execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     const stderr = [];
