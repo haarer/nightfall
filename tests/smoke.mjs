@@ -140,6 +140,10 @@ class Browser {
       '--window-size=900,600',
       '--mute-audio',
       '--autoplay-policy=no-user-gesture-required',
+      // Headless windows can be treated as occluded, which freezes rAF.
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--disable-background-timer-throttling',
     ];
     // CI runners have no GPU: --enable-unsafe-swiftshader lets Chrome's bundled
     // software ANGLE provide WebGL 2. Do NOT add --disable-gpu — with it, recent
@@ -254,9 +258,19 @@ async function openPage(browser, url) {
   const enable = (domain) => browser.cdp.send(domain + '.enable', {}, sessionId)
     .catch(() => sleep(300).then(() => browser.cdp.send(domain + '.enable', {}, sessionId)));
   await Promise.all(['Runtime', 'Log', 'Network'].map(enable));
+  await browser.cdp.send('Page.enable', {}, sessionId);
+  // A headless GPU-composited page may emit zero BeginFrames without a
+  // visible consumer (observed with google-chrome on GitHub Actions: the
+  // app boots but rAF never ticks). A live screencast makes the renderer
+  // produce frames, so the animation loop runs like on a real window.
+  const screencast = await browser.cdp.send('Page.startScreencast', { everyNthFrame: 1 }, sessionId)
+    .then(() => true, () => false);
   const problems = [];
   browser.cdp.onEvent(sessionId, (msg) => {
-    if (msg.method === 'Runtime.exceptionThrown') {
+    if (msg.method === 'Page.screencastFrame') {
+      browser.cdp.send('Page.screencastFrameAck', { sessionId: msg.params.sessionId }, sessionId)
+        .catch(() => { /* session gone */ });
+    } else if (msg.method === 'Runtime.exceptionThrown') {
       const d = msg.params.exceptionDetails;
       problems.push(d.exception?.description || d.text);
     } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
@@ -266,7 +280,7 @@ async function openPage(browser, url) {
       problems.push(msg.params.entry.text);
     }
   });
-  return { page, problems, targetId, sessionId };
+  return { page, problems, targetId, sessionId, screencast };
 }
 
 const READY = `(() => {
@@ -305,6 +319,9 @@ async function withPage(browser, url, name, body) {
     if (ctx.problems.length) diag += `; console ${ctx.problems.slice(0, 3).join(' | ')}`;
     fail(name, `${e.message}${diag}`);
   } finally {
+    if (ctx.screencast) {
+      try { await browser.cdp.send('Page.stopScreencast', {}, ctx.sessionId); } catch { /* ignore */ }
+    }
     try { await browser.cdp.send('Target.closeTarget', { targetId: ctx.targetId }); } catch { /* ignore */ }
   }
 }
