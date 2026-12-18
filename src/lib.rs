@@ -1,4 +1,5 @@
 mod city;
+mod freighter;
 mod output;
 mod scene;
 
@@ -28,6 +29,7 @@ pub struct Renderer {
     noise: gpu::TextureView,
     sampler: gpu::Sampler,
     buildings: city::Buildings,
+    freighter: freighter::Freighter,
     targets: CityTargets,
 }
 
@@ -123,9 +125,21 @@ impl Renderer {
         } else {
             gpu::TextureFormat::Rgba16Float
         };
-        let city = pipeline(&device, "Skyline", CITY, city_format, &[Some(city::LAYOUT)]);
-        let weather = pipeline(&device, "Wet deck and air", WEATHER, output.format(), &[]);
+        let city = pipeline(
+            &device,
+            &shader(&device, "Skyline", CITY),
+            Layer::City,
+            city_format,
+        );
+        let weather = pipeline(
+            &device,
+            &shader(&device, "Wet deck and air", WEATHER),
+            Layer::Weather,
+            output.format(),
+        );
         let buildings = city::Buildings::new(&device);
+        let freighter =
+            freighter::Freighter::new(&device, city_format, &uniforms, &sampler, &noise);
         let targets = CityTargets::new(
             &device,
             size,
@@ -156,6 +170,7 @@ impl Renderer {
             noise,
             sampler,
             buildings,
+            freighter,
             targets,
         })
     }
@@ -198,14 +213,19 @@ impl Renderer {
         let targets = &self.targets;
         self.output
             .submit(&self.device, &self.queue, encoder, |encoder, view| {
-                draw(
-                    encoder,
-                    &self.city,
-                    &self.city_inputs,
-                    &targets.color,
-                    Some((&self.buildings, &targets.depth)),
-                );
-                draw(encoder, &self.weather, &targets.weather_inputs, view, None);
+                {
+                    let mut pass = begin_pass(encoder, &targets.color, Some(&targets.depth));
+                    pass.set_pipeline(&self.city);
+                    pass.set_bind_group(0, &self.city_inputs, &[]);
+                    self.buildings.draw(&mut pass);
+                    if (0.0..74.0).contains(&journey) {
+                        self.freighter.draw(&mut pass);
+                    }
+                }
+                let mut pass = begin_pass(encoder, view, None);
+                pass.set_pipeline(&self.weather);
+                pass.set_bind_group(0, &targets.weather_inputs, &[]);
+                pass.draw(0..3, 0..1);
             })
     }
 }
@@ -267,40 +287,69 @@ fn entry(binding: u32, resource: gpu::BindingResource<'_>) -> gpu::BindGroupEntr
     gpu::BindGroupEntry { binding, resource }
 }
 
-fn pipeline(
-    device: &gpu::Device,
-    label: &str,
-    source: &'static str,
-    format: gpu::TextureFormat,
-    buffers: &[Option<gpu::VertexBufferLayout<'_>>],
-) -> gpu::RenderPipeline {
-    let geometry = !buffers.is_empty();
-    let shader = device.create_shader_module(gpu::ShaderModuleDescriptor {
+fn shader(device: &gpu::Device, label: &str, source: &'static str) -> gpu::ShaderModule {
+    device.create_shader_module(gpu::ShaderModuleDescriptor {
         label: Some(label),
         source: gpu::ShaderSource::Wgsl(source.into()),
-    });
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Layer {
+    City,
+    Hull,
+    Lights,
+    Weather,
+}
+
+fn pipeline(
+    device: &gpu::Device,
+    shader: &gpu::ShaderModule,
+    layer: Layer,
+    format: gpu::TextureFormat,
+) -> gpu::RenderPipeline {
+    let (label, vertex, fragment, buffers): (_, _, _, &[Option<gpu::VertexBufferLayout<'_>>]) =
+        match layer {
+            Layer::City => ("Skyline", "building", "main", &[Some(city::LAYOUT)]),
+            Layer::Hull => ("Freighter", "flight", "hull", &[Some(freighter::LAYOUT)]),
+            Layer::Lights => ("Ion drives", "flight", "lights", &[Some(freighter::LAYOUT)]),
+            Layer::Weather => ("Wet deck and air", "triangle", "main", &[]),
+        };
+    let mut target: gpu::ColorTargetState = format.into();
+    if layer == Layer::Lights {
+        // Preserve the atmospheric distance in alpha behind the glow.
+        target.write_mask = gpu::ColorWrites::COLOR;
+        target.blend = Some(gpu::BlendState {
+            color: gpu::BlendComponent {
+                src_factor: gpu::BlendFactor::One,
+                dst_factor: gpu::BlendFactor::One,
+                operation: gpu::BlendOperation::Add,
+            },
+            alpha: gpu::BlendComponent::REPLACE,
+        });
+    }
     device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: None,
         vertex: gpu::VertexState {
-            module: &shader,
-            entry_point: Some(if geometry { "building" } else { "triangle" }),
+            module: shader,
+            entry_point: Some(vertex),
             compilation_options: Default::default(),
             buffers,
         },
         fragment: Some(gpu::FragmentState {
-            module: &shader,
-            entry_point: Some("main"),
+            module: shader,
+            entry_point: Some(fragment),
             compilation_options: Default::default(),
-            targets: &[Some(format.into())],
+            targets: &[Some(target)],
         }),
         primitive: gpu::PrimitiveState {
-            cull_mode: geometry.then_some(gpu::Face::Back),
+            cull_mode: (layer == Layer::City).then_some(gpu::Face::Back),
             ..Default::default()
         },
-        depth_stencil: geometry.then_some(gpu::DepthStencilState {
+        depth_stencil: (layer != Layer::Weather).then_some(gpu::DepthStencilState {
             format: DEPTH,
-            depth_write_enabled: Some(true),
+            depth_write_enabled: Some(layer != Layer::Lights),
             depth_compare: Some(gpu::CompareFunction::Less),
             stencil: Default::default(),
             bias: Default::default(),
@@ -311,14 +360,12 @@ fn pipeline(
     })
 }
 
-fn draw(
-    encoder: &mut gpu::CommandEncoder,
-    pipeline: &gpu::RenderPipeline,
-    inputs: &gpu::BindGroup,
+fn begin_pass<'a>(
+    encoder: &'a mut gpu::CommandEncoder,
     target: &gpu::TextureView,
-    geometry: Option<(&city::Buildings, &gpu::TextureView)>,
-) {
-    let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+    depth: Option<&gpu::TextureView>,
+) -> gpu::RenderPass<'a> {
+    encoder.begin_render_pass(&gpu::RenderPassDescriptor {
         color_attachments: &[Some(gpu::RenderPassColorAttachment {
             view: target,
             depth_slice: None,
@@ -328,7 +375,7 @@ fn draw(
                 store: gpu::StoreOp::Store,
             },
         })],
-        depth_stencil_attachment: geometry.map(|(_, view)| gpu::RenderPassDepthStencilAttachment {
+        depth_stencil_attachment: depth.map(|view| gpu::RenderPassDepthStencilAttachment {
             view,
             depth_ops: Some(gpu::Operations {
                 load: gpu::LoadOp::Clear(1.0),
@@ -337,14 +384,7 @@ fn draw(
             stencil_ops: None,
         }),
         ..Default::default()
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, inputs, &[]);
-    if let Some((buildings, _)) = geometry {
-        buildings.draw(&mut pass);
-    } else {
-        pass.draw(0..3, 0..1);
-    }
+    })
 }
 
 fn noise_field(device: &gpu::Device, queue: &gpu::Queue) -> gpu::TextureView {

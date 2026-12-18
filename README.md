@@ -44,6 +44,7 @@ Controls hide after 3 s of stillness; move the pointer to bring them back.
 src/lib.rs        Rust bootstrap: adapter request, device, render loop glue
 src/scene.rs      Camera path, projection and music timing
 src/city.rs       Procedural buildings, pylons and elevated walkways
+src/freighter.rs  Hull mesh, cargo bays, bridge and ion drives
 src/output.rs     GPU presentation (direct swapchain / copy fallback)
 src/*.wgsl        The whole picture: city, rain, wet road, freighter, habitat
 web/main.js       Backend selection, hybrid-GPU workarounds, playback controls
@@ -51,9 +52,10 @@ web/synth.js      The entire soundtrack: an AudioWorklet processor (no samples)
 web/audio.js      AudioContext wiring + drift-free music clock
 ```
 
-- **Skyline** — the camera approaches depth-tested 3D buildings. The wet road
-  reflects the same geometry from below, with ripples and roughness distorting
-  the reflection. The freighter and habitat remain procedural sky effects.
+- **Skyline and freighter** — the ship and buildings share a depth buffer.
+  Watch the bow pass behind the pylons and the four engines come into view
+  as the ship recedes. The wet road reflects the same 3D geometry, distorted
+  by ripples and surface roughness. The habitat remains a procedural sky effect.
 - **Rendering** — WebGPU preferred (`high-performance` first on hybrid laptops), WebGL 2
   fallback for Firefox and older drivers. On hybrid NVIDIA/int laptops whose display
   driver allocates a shared image the render GPU cannot import, the app transparently

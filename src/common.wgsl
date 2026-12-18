@@ -26,6 +26,20 @@ fn cityCenter() -> vec2f {
     return (0.5 - scene.origin) * vec2f(scene.viewport.x / scene.viewport.y, 1.0);
 }
 
+// Positive Z points forward. Clip depth is 1 - near/Z after division.
+// Reflect in world space before subtracting eye height, not in image space.
+fn worldClip(world: vec3f, mirror: f32) -> vec4f {
+    let xz = world.xz - scene.cameraXZ;
+    let y = world.y * mirror - scene.eye;
+    let clip = 2.0 * (scene.focal * vec2f(xz.x, y) - cityCenter() * xz.y) / scene.citySpan;
+    return vec4f(clip, xz.y - 1.0, xz.y);
+}
+
+// The atmosphere pass uses the same distance scale for all opaque geometry.
+fn atmosphereDistance(inverseZ: f32) -> f32 {
+    return clamp((1.0 / inverseZ - 145.0) / 1060.0, 0.018, 0.93);
+}
+
 fn projection(pixel: vec2f) -> vec2f {
     let origin = scene.viewport * vec2f(scene.origin.x, 1.0 - scene.origin.y);
     return (pixel - origin) * vec2f(1.0, -1.0) / scene.viewport.y;

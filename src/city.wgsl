@@ -35,14 +35,12 @@ const CORNER = array<vec2f, 6>(
         extent = size.zy;
     }
     let rotation = mat2x2f(pose.xy, vec2f(-pose.y, pose.x));
-    let xz = base.xz + rotation * (corner.xz * size.xz * 0.5) - scene.cameraXZ;
-    let y = mirror * (base.y + (corner.y + 1.0) * 0.5 * size.y) - scene.eye;
+    let xz = base.xz + rotation * (corner.xz * size.xz * 0.5);
+    let y = base.y + (corner.y + 1.0) * 0.5 * size.y;
     let direction = rotation * normal.xz;
     let exposure = 0.43 + 0.58 * max(0.0, dot(direction, vec2f(0.38, -0.925)));
-    // Positive Z points forward. Clip depth is 1 - near/Z after division.
-    let clip = 2.0 * (scene.focal * vec2f(xz.x, y) - cityCenter() * xz.y) / scene.citySpan;
     var out: Wall;
-    out.position = vec4f(clip, xz.y - 1.0, xz.y);
+    out.position = worldClip(vec3f(xz.x, y, xz.y), mirror);
     out.uv = p * 0.5 + 0.5;
     out.extent = extent;
     out.material = vec4f(select(base.w, 1.0, face >= 4u), size.w, pose.z, exposure);
@@ -98,7 +96,7 @@ fn pylon(uv: vec2f, metres: vec2f, side: f32) -> vec3f {
     let kind = wall.material.x;
     let seed = wall.material.y;
     // Alpha carries atmospheric distance only. Occlusion uses the depth buffer.
-    let depth = clamp((1.0 / wall.position.w - 145.0) / 1060.0, 0.018, 0.93);
+    let depth = atmosphereDistance(wall.position.w);
     var rgb: vec3f;
     if kind == 0.0 {
         rgb = facade(wall.uv, metres, pixel, seed, wall.material.z, depth);
