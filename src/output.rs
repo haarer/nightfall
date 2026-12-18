@@ -104,14 +104,9 @@ impl Output {
                     Frame::Success(frame) | Frame::Suboptimal(frame) => frame,
                     Frame::Outdated => {
                         surface.configure(device, config);
-                        queue.submit([encoder.finish()]);
                         return Ok(JsValue::UNDEFINED);
                     }
-                    Frame::Timeout | Frame::Occluded => {
-                        // The encoder may also contain the first skyline pass.
-                        queue.submit([encoder.finish()]);
-                        return Ok(JsValue::UNDEFINED);
-                    }
+                    Frame::Timeout | Frame::Occluded => return Ok(JsValue::UNDEFINED),
                     Frame::Lost => return Err("Canvas surface lost".into()),
                     Frame::Validation => return Err("Canvas texture validation failed".into()),
                 };

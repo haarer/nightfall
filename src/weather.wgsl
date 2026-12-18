@@ -2,19 +2,21 @@
 @group(0) @binding(3) var skyline: texture_2d<f32>;
 
 fn architecture(p: vec2f) -> vec4f {
-    let uv = vec2f(scene.origin.x + p.x * scene.viewport.y / scene.viewport.x, 1.0 - scene.origin.y - p.y);
+    let uv = 0.5 + (p - cityCenter()) * vec2f(1.0, -1.0) / scene.citySpan;
     let inset = 0.5 / scene.viewport;
     return textureSampleLevel(skyline, linearSampler, clamp(uv, inset, 1.0 - inset), 0.0);
 }
 
-fn beacon(p: vec2f) -> vec3f {
-    let d = vec2f(abs(p.x), p.y) / dolly() - vec2f(0.497, 0.558);
+fn beacon(p: vec2f, reflected: bool) -> vec3f {
+    let light = vec2f(select(scene.beacons.x, scene.beacons.y, p.x > 0.0),
+                      select(scene.beacons.z, scene.beacons.w, reflected));
+    let d = p - light;
     let pulse = pow(max(0.0, cos(scene.time * 2.43)), 6.0);
     let spot = 2.6 * halo(d, vec2f(0.00155)) + 0.14 * halo(d, vec2f(0.006));
     return vec3f(1.0, 0.014, 0.082) * spot * (0.65 + 1.8 * pulse);
 }
 
-fn air(p: vec2f, city: vec4f) -> vec3f {
+fn air(p: vec2f, city: vec4f, reflected: bool) -> vec3f {
     let t = scene.time;
     let wind = vec2f(t * 0.041, t * 0.009);
     let cloudbank = cloud(p * vec2f(6.0, 11.0) - wind + 19.0);
@@ -29,7 +31,9 @@ fn air(p: vec2f, city: vec4f) -> vec3f {
     let steam = smoothstep(0.41, 0.76, 0.48 * mist + 0.25 * tendrils + 0.27 * cloudbank);
     let density = min(0.96, (0.09 + 0.89 * trans) * low * (0.62 + steam * 1.34));
     let haze = vec3f(0.036, 0.059, 0.103) * (0.76 + 0.62 * steam);
-    var rgb = mix(city.rgb * (0.78 + cloudbank * 0.41), haze, density);
+    let sky = mix(vec3f(0.00007, 0.00045, 0.0021), vec3f(0.022, 0.043, 0.072), exp(-y * 5.6));
+    let background = sky * (0.49 + cloudbank * 0.98) * smoothstep(0.93, 1.0, trans);
+    var rgb = mix((city.rgb + background) * (0.78 + cloudbank * 0.41), haze, density);
     let industrial = halo(vec2f(abs(p.x) - 0.382, y - 0.056), vec2f(0.105, 0.048));
     rgb += vec3f(0.012, 0.032, 0.064) * industrial * (0.13 + steam) * trans;
     let lightSpace = p - vec2f(roadAxis(0.0), 0.0);
@@ -41,7 +45,7 @@ fn air(p: vec2f, city: vec4f) -> vec3f {
     let source = halo(lightSpace, vec2f(0.049, 0.005)) * 2.71;
     rgb += ROSE * light * (diffusion + source + 0.24 * halo(lightSpace, vec2f(0.206, 0.007)));
     rgb += vec3f(1.0, 0.46, 0.62) * light * 1.7 * halo(lightSpace, vec2f(0.047, 0.0014));
-    return journeySky(p, city, rgb + beacon(p));
+    return journeySky(p, city, rgb + beacon(p, reflected));
 }
 
 // A rain impact propagates across the road in ground coordinates, not screen
@@ -61,7 +65,7 @@ fn pavement(p: vec2f) -> vec3f {
     // by the slopes of the water film, aggregate and expanding impact rings.
     let d = max(-p.y, 0.0001);
     let axis = roadAxis(p.y);
-    let q = vec2f(p.x - axis, scene.focal) * (scene.eye / d) + vec2f(0.0, odometer());
+    let q = vec2f(p.x - axis, scene.focal) * (scene.eye / d) + vec2f(0.0, scene.travel);
     let t = scene.time;
     let ground = cloud(q * vec2f(0.83, 1.26));
     let aggregate = cloud(q * vec2f(4.7, 5.3) + ground * 1.64);
@@ -80,11 +84,12 @@ fn pavement(p: vec2f) -> vec3f {
     let radius = (0.001 + 0.012 * roughness) * near;
     let spread = vec2f(radius * 0.6, radius * 2.0);
     let center = vec2f(reflected.x, max(0.0, reflected.y));
-    let uv = center / dolly();
+    // The lower half contains the independently projected mirrored geometry.
+    let uv = vec2f(center.x, -center.y);
     let mirror = architecture(uv) * 0.55 + 0.225 * (architecture(uv + spread) + architecture(uv - spread));
     let wet = 0.19 + 0.81 * film;
     let fresnel = 0.12 + 0.84 * pow(1.0 - d, 3.65);
-    var rgb = air(center, mirror) * fresnel * mix(0.92, wet, near);
+    var rgb = air(center, mirror, true) * fresnel * mix(0.92, wet, near);
     let chips = noise(q * vec2f(76.0, 131.0));
     let gritLight = sq(grainSize.y) * (0.4 + chips.x);
     rgb += vec3f(0.0013, 0.003, 0.006) * (ground + gritLight * (1.0 - film));
@@ -123,7 +128,7 @@ fn railing(p: vec2f, rgb: vec3f) -> vec3f {
     let mask = smoothstep(0.08, 0.49, x) * line(p.y - (upper + lower) * 0.5, (upper - lower) * 0.5);
     let rim = line(p.y - upper + 0.001, 0.0013) + line(p.y + x * 0.017, 0.0006);
     let lip = line(p.y - lower, 0.0013) + line(p.y - lower * 0.86, 0.00045);
-    let segment = fract(1.95 / max(0.05, x) + odometer() * 0.13);
+    let segment = fract(1.95 / max(0.05, x) + scene.travel * 0.13);
     let panel = 0.52 + 0.48 * smoothstep(0.0, 0.038, segment);
     let marker = line(p.y + x * 0.026, 0.0011) * line(segment - 0.25, 0.009);
     let recessed = line(segment - 0.5, 0.413) * line(p.y + 0.033 * x, x * 0.012);
@@ -146,7 +151,7 @@ fn rainfall(p: vec2f, rate: f32, t: f32) -> f32 {
     let p = deckSpace(projection(pixel.xy));
     var rgb: vec3f;
     if p.y >= 0.0 {
-        rgb = air(p, architecture(p / dolly()));
+        rgb = air(p, architecture(p), false);
     } else {
         rgb = pavement(p);
     }

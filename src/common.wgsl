@@ -3,11 +3,15 @@ struct Scene {
     origin: vec2f,
     focal: f32,
     eye: f32,
-    padding: vec2f,
+    cameraXZ: vec2f,
     time: f32,
     kick: f32,
     swell: f32,
     journey: f32,
+    citySpan: vec2f,
+    travel: f32,
+    bank: f32,
+    beacons: vec4f,
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
 @group(0) @binding(1) var linearSampler: sampler;
@@ -15,6 +19,11 @@ struct Scene {
 
 @vertex fn triangle(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
     return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+}
+
+// Centre of the unbanked city render target in deck coordinates.
+fn cityCenter() -> vec2f {
+    return (0.5 - scene.origin) * vec2f(scene.viewport.x / scene.viewport.y, 1.0);
 }
 
 fn projection(pixel: vec2f) -> vec2f {

@@ -1,22 +1,13 @@
 
-// The deck starts banking only after the freighter has cleared the pylons.
-fn bank() -> f32 { return smoothstep(53.0, 72.0, scene.journey); }
 fn reveal() -> f32 { return smoothstep(57.0, 74.0, scene.journey); }
-fn dolly() -> f32 {
-    return 1.0 + 0.21 * smoothstep(0.0, 54.0, scene.journey) + 1.25 * bank();
-}
 fn deckSpace(p: vec2f) -> vec2f {
-    let angle = bank() * 0.18;
+    let angle = scene.bank * 0.18;
     let c = cos(angle);
     let s = sin(angle);
     return mat2x2f(c, -s, s, c) * p;
 }
 fn roadAxis(y: f32) -> f32 {
-    return 0.282 * bank() * exp(min(y, 0.0) * 13.0);
-}
-fn odometer() -> f32 {
-    let t = max(0.0, scene.journey);
-    return 1.65 * (t - 1.6 * (1.0 - exp(-t / 1.6)));
+    return 0.282 * scene.bank * exp(min(y, 0.0) * 13.0);
 }
 
 fn box(p: vec2f, halfSize: vec2f) -> f32 {

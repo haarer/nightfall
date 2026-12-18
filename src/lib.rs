@@ -1,3 +1,4 @@
+mod city;
 mod output;
 mod scene;
 
@@ -26,15 +27,18 @@ pub struct Renderer {
     weather: gpu::RenderPipeline,
     noise: gpu::TextureView,
     sampler: gpu::Sampler,
-    cache: Option<CityCache>,
+    buildings: city::Buildings,
+    targets: CityTargets,
 }
 
-// The same radiance field supplies the visible skyline and its mirror image.
-// Only a change of viewpoint or resolution requires a new architectural pass.
-struct CityCache {
-    view: gpu::TextureView,
+// Reuse the allocations, never the contents: both views are drawn each frame.
+struct CityTargets {
+    color: gpu::TextureView,
+    depth: gpu::TextureView,
     weather_inputs: gpu::BindGroup,
 }
+
+const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth24Plus;
 
 #[wasm_bindgen]
 impl Renderer {
@@ -95,7 +99,7 @@ impl Renderer {
         let output = output::Output::new(surface, &adapter, &device, size.0, size.1)?;
         let uniforms = device.create_buffer(&gpu::BufferDescriptor {
             label: Some("Scene clock and camera"),
-            size: std::mem::size_of::<[f32; 12]>() as u64,
+            size: std::mem::size_of::<scene::Uniforms>() as u64,
             usage: gpu::BufferUsages::UNIFORM | gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -108,7 +112,7 @@ impl Renderer {
             ..Default::default()
         });
         // WebGL 2 without EXT_color_buffer_float can still preserve shadow
-        // detail by encoding the cached sky in an sRGB render target.
+        // detail by encoding the city in an sRGB render target.
         let city_format = if webgl
             && !adapter
                 .get_texture_format_features(gpu::TextureFormat::Rgba16Float)
@@ -119,16 +123,22 @@ impl Renderer {
         } else {
             gpu::TextureFormat::Rgba16Float
         };
-        let city = pipeline(&device, "Skyline", CITY, city_format);
-        let weather = pipeline(&device, "Wet deck and air", WEATHER, output.format());
+        let city = pipeline(&device, "Skyline", CITY, city_format, &[Some(city::LAYOUT)]);
+        let weather = pipeline(&device, "Wet deck and air", WEATHER, output.format(), &[]);
+        let buildings = city::Buildings::new(&device);
+        let targets = CityTargets::new(
+            &device,
+            size,
+            city_format,
+            &weather,
+            &uniforms,
+            &sampler,
+            &noise,
+        );
         let city_inputs = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("Skyline inputs"),
             layout: &city.get_bind_group_layout(0),
-            entries: &[
-                entry(0, uniforms.as_entire_binding()),
-                entry(1, gpu::BindingResource::Sampler(&sampler)),
-                entry(2, gpu::BindingResource::TextureView(&noise)),
-            ],
+            entries: &[entry(0, uniforms.as_entire_binding())],
         });
         if let Some(error) = validation.pop().await {
             return Err(error.to_string().into());
@@ -145,7 +155,8 @@ impl Renderer {
             weather,
             noise,
             sampler,
-            cache: None,
+            buildings,
+            targets,
         })
     }
 
@@ -159,7 +170,15 @@ impl Renderer {
     pub fn resize(&mut self, width: u32, height: u32) {
         if (width, height) != self.output.size() && width > 0 && height > 0 {
             self.output.resize(&self.device, width, height);
-            self.cache = None;
+            self.targets = CityTargets::new(
+                &self.device,
+                (width, height),
+                self.city_format,
+                &self.weather,
+                &self.uniforms,
+                &self.sampler,
+                &self.noise,
+            );
         }
     }
 
@@ -175,25 +194,34 @@ impl Renderer {
             .uniforms(width, height, seconds, music_seconds, journey);
         self.queue
             .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&params));
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        if self.cache.is_none() {
-            let cache = self.create_cache();
-            draw(&mut encoder, &self.city, &self.city_inputs, &cache.view);
-            self.cache = Some(cache);
-        }
-        let inputs = &self.cache.as_ref().unwrap().weather_inputs;
+        let encoder = self.device.create_command_encoder(&Default::default());
+        let targets = &self.targets;
         self.output
             .submit(&self.device, &self.queue, encoder, |encoder, view| {
-                draw(encoder, &self.weather, inputs, view);
+                draw(
+                    encoder,
+                    &self.city,
+                    &self.city_inputs,
+                    &targets.color,
+                    Some((&self.buildings, &targets.depth)),
+                );
+                draw(encoder, &self.weather, &targets.weather_inputs, view, None);
             })
     }
 }
 
-impl Renderer {
-    fn create_cache(&self) -> CityCache {
-        let (width, height) = self.output.size();
-        let texture = self.device.create_texture(&gpu::TextureDescriptor {
-            label: Some("Skyline radiance"),
+impl CityTargets {
+    fn new(
+        device: &gpu::Device,
+        (width, height): (u32, u32),
+        format: gpu::TextureFormat,
+        weather: &gpu::RenderPipeline,
+        uniforms: &gpu::Buffer,
+        sampler: &gpu::Sampler,
+        noise: &gpu::TextureView,
+    ) -> Self {
+        let descriptor = gpu::TextureDescriptor {
+            label: Some("City radiance and distance"),
             size: gpu::Extent3d {
                 width,
                 height,
@@ -202,23 +230,34 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: gpu::TextureDimension::D2,
-            format: self.city_format,
+            format,
             usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        let weather_inputs = self.device.create_bind_group(&gpu::BindGroupDescriptor {
+        };
+        let color = device
+            .create_texture(&descriptor)
+            .create_view(&Default::default());
+        let depth = device
+            .create_texture(&gpu::TextureDescriptor {
+                label: Some("City depth"),
+                format: DEPTH,
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT,
+                ..descriptor
+            })
+            .create_view(&Default::default());
+        let weather_inputs = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("Atmosphere inputs"),
-            layout: &self.weather.get_bind_group_layout(0),
+            layout: &weather.get_bind_group_layout(0),
             entries: &[
-                entry(0, self.uniforms.as_entire_binding()),
-                entry(1, gpu::BindingResource::Sampler(&self.sampler)),
-                entry(2, gpu::BindingResource::TextureView(&self.noise)),
-                entry(3, gpu::BindingResource::TextureView(&view)),
+                entry(0, uniforms.as_entire_binding()),
+                entry(1, gpu::BindingResource::Sampler(sampler)),
+                entry(2, gpu::BindingResource::TextureView(noise)),
+                entry(3, gpu::BindingResource::TextureView(&color)),
             ],
         });
-        CityCache {
-            view,
+        Self {
+            color,
+            depth,
             weather_inputs,
         }
     }
@@ -233,7 +272,9 @@ fn pipeline(
     label: &str,
     source: &'static str,
     format: gpu::TextureFormat,
+    buffers: &[Option<gpu::VertexBufferLayout<'_>>],
 ) -> gpu::RenderPipeline {
+    let geometry = !buffers.is_empty();
     let shader = device.create_shader_module(gpu::ShaderModuleDescriptor {
         label: Some(label),
         source: gpu::ShaderSource::Wgsl(source.into()),
@@ -243,9 +284,9 @@ fn pipeline(
         layout: None,
         vertex: gpu::VertexState {
             module: &shader,
-            entry_point: Some("triangle"),
+            entry_point: Some(if geometry { "building" } else { "triangle" }),
             compilation_options: Default::default(),
-            buffers: &[],
+            buffers,
         },
         fragment: Some(gpu::FragmentState {
             module: &shader,
@@ -253,8 +294,17 @@ fn pipeline(
             compilation_options: Default::default(),
             targets: &[Some(format.into())],
         }),
-        primitive: Default::default(),
-        depth_stencil: None,
+        primitive: gpu::PrimitiveState {
+            cull_mode: geometry.then_some(gpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: geometry.then_some(gpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(gpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
         multisample: Default::default(),
         multiview_mask: None,
         cache: None,
@@ -266,6 +316,7 @@ fn draw(
     pipeline: &gpu::RenderPipeline,
     inputs: &gpu::BindGroup,
     target: &gpu::TextureView,
+    geometry: Option<(&city::Buildings, &gpu::TextureView)>,
 ) {
     let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
         color_attachments: &[Some(gpu::RenderPassColorAttachment {
@@ -277,11 +328,23 @@ fn draw(
                 store: gpu::StoreOp::Store,
             },
         })],
+        depth_stencil_attachment: geometry.map(|(_, view)| gpu::RenderPassDepthStencilAttachment {
+            view,
+            depth_ops: Some(gpu::Operations {
+                load: gpu::LoadOp::Clear(1.0),
+                store: gpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
         ..Default::default()
     });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, inputs, &[]);
-    pass.draw(0..3, 0..1);
+    if let Some((buildings, _)) = geometry {
+        buildings.draw(&mut pass);
+    } else {
+        pass.draw(0..3, 0..1);
+    }
 }
 
 fn noise_field(device: &gpu::Device, queue: &gpu::Queue) -> gpu::TextureView {
