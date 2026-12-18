@@ -255,22 +255,21 @@ async function openPage(browser, url) {
   }
   if (!sessionId) throw new Error(`could not attach to page target: ${lastAttachError?.message}`);
   const page = makePageContext(browser.cdp, sessionId);
-  const enable = (domain) => browser.cdp.send(domain + '.enable', {}, sessionId)
-    .catch(() => sleep(300).then(() => browser.cdp.send(domain + '.enable', {}, sessionId)));
+  const enable = async (domain) => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try { return await browser.cdp.send(domain + '.enable', {}, sessionId); }
+      catch (e) {
+        if (!/timeout/i.test(e.message)) throw e;
+        await sleep(400);
+      }
+    }
+    throw new Error(`could not enable ${domain} domain`);
+  };
   await Promise.all(['Runtime', 'Log', 'Network'].map(enable));
   await browser.cdp.send('Page.enable', {}, sessionId);
-  // A headless GPU-composited page may emit zero BeginFrames without a
-  // visible consumer (observed with google-chrome on GitHub Actions: the
-  // app boots but rAF never ticks). A live screencast makes the renderer
-  // produce frames, so the animation loop runs like on a real window.
-  const screencast = await browser.cdp.send('Page.startScreencast', { everyNthFrame: 1 }, sessionId)
-    .then(() => true, () => false);
   const problems = [];
   browser.cdp.onEvent(sessionId, (msg) => {
-    if (msg.method === 'Page.screencastFrame') {
-      browser.cdp.send('Page.screencastFrameAck', { sessionId: msg.params.sessionId }, sessionId)
-        .catch(() => { /* session gone */ });
-    } else if (msg.method === 'Runtime.exceptionThrown') {
+    if (msg.method === 'Runtime.exceptionThrown') {
       const d = msg.params.exceptionDetails;
       problems.push(d.exception?.description || d.text);
     } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
@@ -280,7 +279,15 @@ async function openPage(browser, url) {
       problems.push(msg.params.entry.text);
     }
   });
-  return { page, problems, targetId, sessionId, screencast };
+  // Headless GPU compositing may emit zero BeginFrames without a consumer
+  // (google-chrome on GitHub Actions delivers no rAF ticks at all, verified
+  // on a pushed build). captureScreenshot forces one BeginFrame — enough for
+  // one app render — so liveness is measured on pixels, not rAF counts.
+  page.shot = async () => {
+    const { data } = await browser.cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+    return createHash('sha256').update(Buffer.from(data, 'base64')).digest('hex');
+  };
+  return { page, problems, targetId, sessionId };
 }
 
 const READY = `(() => {
@@ -298,14 +305,19 @@ async function waitReady(page) {
   return state;
 }
 
-// Observe the render loop without touching the shipped sources. The app calls
-// requestAnimationFrame every frame, so wrapping it after boot still counts.
-const attachRafCounter = (page) => page.eval(`(() => {
-  window.__rafCount = 0;
-  const raf = window.requestAnimationFrame.bind(window);
-  window.requestAnimationFrame = (cb) => raf((t) => { window.__rafCount++; return cb(t); });
-})()`);
-const rafCount = (page) => page.eval('window.__rafCount');
+// The controls' idle fade is a DOM animation that would change screenshots
+// even with the canvas frozen — remove it before pixel comparisons.
+const hideUi = (page) => page.eval(
+  `(() => { document.querySelector('#controls').style.display = 'none'; })()`);
+
+// Two captures must be >1 BeginFrame apart for the scene to differ: rain and
+// the road strip are time-driven, so any two animated moments never match.
+const animated = async (page, gapMs) => {
+  const a = await page.shot();
+  await sleep(gapMs);
+  const b = await page.shot();
+  return a !== b;
+};
 
 async function withPage(browser, url, name, body) {
   const ctx = await openPage(browser, url);
@@ -319,9 +331,6 @@ async function withPage(browser, url, name, body) {
     if (ctx.problems.length) diag += `; console ${ctx.problems.slice(0, 3).join(' | ')}`;
     fail(name, `${e.message}${diag}`);
   } finally {
-    if (ctx.screencast) {
-      try { await browser.cdp.send('Page.stopScreencast', {}, ctx.sessionId); } catch { /* ignore */ }
-    }
     try { await browser.cdp.send('Target.closeTarget', { targetId: ctx.targetId }); } catch { /* ignore */ }
   }
 }
@@ -332,21 +341,20 @@ async function scenarioWebgl(browser, baseUrl) {
   await withPage(browser, baseUrl + '/?backend=webgl', 'boot webgl', async (page) => {
     const state = await waitReady(page);
     if (state.backend !== 'webgl2') throw new Error(`backend is ${state.backend}, expected webgl2`);
-    await attachRafCounter(page);
-    const a = await rafCount(page);
-    await sleep(400);
-    const b = await rafCount(page);
-    if (b <= a) throw new Error(`render loop stalled while playing (rAF ${a} -> ${b})`);
+    await hideUi(page);
+    if (!(await animated(page, 600))) {
+      throw new Error('scene produced identical screenshots 600ms apart while playing');
+    }
     await page.eval(`document.querySelector('#pause').click()`);
-    await sleep(150); // let the final in-flight frame land
-    const c = await rafCount(page);
+    await sleep(300); // let the final in-flight frame land
+    const c = await page.shot();
     await sleep(600);
-    const d = await rafCount(page);
-    if (d !== c) throw new Error(`paused page kept drawing (rAF ${c} -> ${d})`);
+    const d = await page.shot();
+    if (c !== d) throw new Error('paused page kept changing pixels');
     await page.eval(`document.querySelector('#pause').click()`);
-    await sleep(400);
-    const e = await rafCount(page);
-    if (e <= d) throw new Error(`render loop did not restart after resume (rAF ${d} -> ${e})`);
+    if (!(await animated(page, 600))) {
+      throw new Error('render loop did not restart after resume');
+    }
     return `backend ${state.backend}, presentation ${state.presentation}`;
   });
 }
@@ -356,15 +364,14 @@ async function scenarioJourney(browser, baseUrl) {
     await waitReady(page);
     const pressed = await page.eval(`document.querySelector('#journey').getAttribute('aria-pressed')`);
     if (pressed !== 'true') throw new Error(`?journey=74 did not start the journey (aria-pressed ${pressed})`);
-    await attachRafCounter(page);
     await page.eval(`document.querySelector('#journey').click()`);
     await sleep(150);
     const off = await page.eval(`document.querySelector('#journey').getAttribute('aria-pressed')`);
     if (off !== 'false') throw new Error(`journey button did not return to the window (aria-pressed ${off})`);
-    const a = await rafCount(page);
-    await sleep(400);
-    const b = await rafCount(page);
-    if (b <= a) throw new Error(`render loop stalled after journey toggle (rAF ${a} -> ${b})`);
+    await hideUi(page);
+    if (!(await animated(page, 600))) {
+      throw new Error('render loop stalled after journey toggle');
+    }
     return 'chapter start, return to window, loop alive';
   });
 }
